@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cwchar>
 #include <unordered_map>
+#include <vector>
 #include "MinHook.h"
 
 namespace Retail {
@@ -14,6 +15,8 @@ namespace Retail {
     constexpr uintptr_t ADDR_NUISYSTEM_GETBACKBUFFERHEIGHT = 0x0041CC2B;
     constexpr uintptr_t ADDR_PMAINGAMECOMPONENT            = 0x013B86A0;
     constexpr uintptr_t ADDR_CHOVERABLE_ISHOVERED          = 0x0055B8F0;
+    constexpr uintptr_t ADDR_CLIST_CANMOVE                 = 0x00537776; // NUISystem::CList::CanMove
+    constexpr uintptr_t ADDR_CICONTEXT_DRAW                = 0x00542A30; // NUISystem::CIconText::Draw
 
     // DisplayManager & Virtual HUD Scope (CPlayerGui / NPlayerGui / CSubtitleRenderer / CTCTavernGame)
     constexpr uintptr_t ADDR_GPDISPLAYMANAGER              = 0x013B8390;
@@ -58,6 +61,7 @@ namespace Retail {
     constexpr uintptr_t ADDR_CPROGRESSDISPLAY_DRAWRETAIL   = 0x00498490;
     constexpr uintptr_t ADDR_CRENDERMANAGER2D_ADDTEXT      = 0x009DB700;
     constexpr uintptr_t ADDR_CRENDERMANAGER2D_ADD2DTRI     = 0x009DC030;
+    constexpr uintptr_t ADDR_MOVIESUBTITLES_UPDATE         = 0x009BD910; // CXMVPlayer movie subtitles update & draw
     constexpr uintptr_t ADDR_CENGINE_WORLDTOSCREEN         = 0x00B242D0; // CEngine::ConvertWorldPosToScreenPos
 }
 
@@ -193,6 +197,8 @@ static void InitIniPath(HMODULE hMod) {
 using GetBackBufferDim_t = double(__cdecl*)();
 using GetUIScale_t       = C2DVector* (__fastcall*)(void* _this, void* edx, C2DVector* outResult);
 using IsHovered_t        = bool(__fastcall*)(void* _this, void* edx, const C2DBoxI* mousePos);
+using CListCanMove_t     = C2DVector* (__fastcall*)(void* _this, void* edx, C2DVector* outResult, const C2DVector* where);
+using CIconTextDraw_t    = void(__fastcall*)(void* _this, void* edx, void* engine, void* pHandle, int layer, int* pPrimIndex, void* pParent);
 
 using GetRenderTargetDimensions_t = C2DExtentsI* (__fastcall*)(void* _this, void* edx, C2DExtentsI* outDims);
 
@@ -224,10 +230,13 @@ using RegionGlobalDraw_t  = char(__fastcall*)(void* _this, void* edx, int interp
 using DrawRetailDisplay_t = void(__fastcall*)(void* _this, void* edx, const void* textToDisplay, float percentComplete, bool forcePercentage);
 using AddText_t           = void(__fastcall*)(void* _this, void* edx, const void* pos, float scale, const void* wideStr, const void* font, const void* colour, uint32_t flags);
 using Add2DTri_t          = void(__fastcall*)(void* _this, void* edx, const CTVertexRHWColSpecTex1* v1, const CTVertexRHWColSpecTex1* v2, const CTVertexRHWColSpecTex1* v3, uint32_t flags, void* texture);
+using MovieSubtitles_t    = int(__fastcall*)(void* _this, void* edx, float time, char draw);
 using WorldToScreen_t     = bool(__fastcall*)(void* _this, void* edx, const void* wpos, C2DVector* mpos);
 
 static GetUIScale_t                o_GetUIScale = nullptr;
 static IsHovered_t                 o_IsHovered = nullptr;
+static CListCanMove_t              o_CListCanMove = nullptr;
+static CIconTextDraw_t             o_CIconTextDraw = nullptr;
 static GetRenderTargetDimensions_t o_GetRTDims = nullptr;
 
 static VoidPrep_t                  o_PlayerGuiDrawPrepare = nullptr;
@@ -265,6 +274,7 @@ static RegionGlobalDraw_t          o_RegionGlobalDraw = nullptr;
 static DrawRetailDisplay_t         o_DrawRetailDisplay = nullptr;
 static AddText_t                   o_AddText = nullptr;
 static Add2DTri_t                  o_Add2DTri = nullptr;
+static MovieSubtitles_t            o_MovieSubtitlesUpdate = nullptr;
 static WorldToScreen_t             o_ConvertWorldPosToScreenPos = nullptr;
 
 // ============================================================================
@@ -278,6 +288,7 @@ thread_local float tl_hudScaleX             = 1.0f;
 thread_local float tl_hudScaleY             = 1.0f;
 thread_local int   tl_uiParticleScopeDepth  = 0;
 thread_local float tl_pending2DParticleScale = 1.0f;
+thread_local int   tl_listCanMoveScaleCall   = -1;
 
 enum class ParticleScaleMode : uint8_t {
     None = 0,
@@ -396,10 +407,67 @@ static float ComputeMenuUIScale() {
 }
 
 static C2DVector* __fastcall hk_GetUIScale(void* /*_this*/, void* /*edx*/, C2DVector* outResult) {
+    // NUISystem::CList::CanMove (0x00537776) unconditionally calls GetUIScale 3 times before branching;
+    // the 3rd call (0x0053786D) erroneously multiplies (ConvertY(absy) - absy) by UIScale.Y, shifting
+    // the bottom scroll limit down at >768p and blocking lists from scrolling to the end.
+    if (tl_listCanMoveScaleCall >= 0 && ++tl_listCanMoveScaleCall == 3) {
+        outResult->X = 1.0f;
+        outResult->Y = 1.0f;
+        return outResult;
+    }
+
     float finalScale = ComputeMenuUIScale();
     outResult->X = finalScale;
     outResult->Y = finalScale;
     return outResult;
+}
+
+static C2DVector* __fastcall hk_CListCanMove(void* _this, void* edx, C2DVector* outResult, const C2DVector* where) {
+    const int prevCall = tl_listCanMoveScaleCall;
+    tl_listCanMoveScaleCall = 0;
+    C2DVector* ret = o_CListCanMove(_this, edx, outResult, where);
+    tl_listCanMoveScaleCall = prevCall;
+    return ret;
+}
+
+static void __fastcall hk_CIconTextDraw(void* _this, void* edx, void* engine, void* pHandle, int layer, int* pPrimIndex, void* pParent) {
+    auto* base = reinterpret_cast<uint8_t*>(_this);
+    const float zoomX = *reinterpret_cast<const float*>(base + 264); // RelativeRenderZoom.X
+    const float zoomY = *reinterpret_cast<const float*>(base + 268); // RelativeRenderZoom.Y
+
+    if (zoomX > 0.0f && zoomY > 0.0f &&
+        (std::fabsf(zoomX - 1.0f) > 1e-4f || std::fabsf(zoomY - 1.0f) > 1e-4f)) {
+        // NUISystem::CIconText::Draw scales icon sizes by RelativeRenderZoom, but forgets to scale
+        // Size.X (+204) for right/center alignment and each icon's Offset.X/Y (+20/+24, stride 28).
+        float* sizeXPtr = reinterpret_cast<float*>(base + 204);
+        const float savedSizeX = *sizeXPtr;
+        *sizeXPtr = savedSizeX * zoomX;
+
+        uint8_t* iconsFirst = *reinterpret_cast<uint8_t**>(base + 396);
+        uint8_t* iconsLast  = *reinterpret_cast<uint8_t**>(base + 400);
+        constexpr size_t kIconStride = 28;
+        std::vector<C2DVector> savedOffsets;
+        if (iconsFirst && iconsLast > iconsFirst) {
+            const size_t count = static_cast<size_t>(iconsLast - iconsFirst) / kIconStride;
+            savedOffsets.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                auto* off = reinterpret_cast<C2DVector*>(iconsFirst + i * kIconStride + 20);
+                savedOffsets.push_back(*off);
+                off->X *= zoomX;
+                off->Y *= zoomY;
+            }
+        }
+
+        o_CIconTextDraw(_this, edx, engine, pHandle, layer, pPrimIndex, pParent);
+
+        *sizeXPtr = savedSizeX;
+        for (size_t i = 0; i < savedOffsets.size(); ++i) {
+            *reinterpret_cast<C2DVector*>(iconsFirst + i * kIconStride + 20) = savedOffsets[i];
+        }
+        return;
+    }
+
+    o_CIconTextDraw(_this, edx, engine, pHandle, layer, pPrimIndex, pParent);
 }
 
 static bool __fastcall hk_CHoverable_IsHovered(void* _this, void* /*edx*/, const C2DBoxI* mousePos) {
@@ -687,6 +755,11 @@ static void __fastcall hk_DrawRetailDisplay(void* _this, void* edx, const void* 
     o_DrawRetailDisplay(_this, edx, textToDisplay, percentComplete, forcePercentage);
 }
 
+static int __fastcall hk_MovieSubtitlesUpdate(void* _this, void* edx, float time, char draw) {
+    HudScopeGuard scope;
+    return o_MovieSubtitlesUpdate(_this, edx, time, draw);
+}
+
 static void __fastcall hk_AddText(void* _this, void* edx, const void* pos, float scale, const void* wideStr, const void* font, const void* colour, uint32_t flags) {
     // QuickDraw2DTriInfo vector in CRenderManager2D: _Myfirst at +0x3E94, _Mylast at +0x3E98 (60 bytes/entry).
     constexpr size_t kTriInfoVecOffset = 0x3E94;
@@ -757,6 +830,8 @@ static DWORD WINAPI InitThread(LPVOID lpParam) {
     // NUISystem hooks
     HookAddr(Retail::ADDR_NUISYSTEM_GETUISCALE,          &hk_GetUIScale,                &o_GetUIScale);
     HookAddr(Retail::ADDR_CHOVERABLE_ISHOVERED,          &hk_CHoverable_IsHovered,      &o_IsHovered);
+    HookAddr(Retail::ADDR_CLIST_CANMOVE,                 &hk_CListCanMove,              &o_CListCanMove);
+    HookAddr(Retail::ADDR_CICONTEXT_DRAW,                &hk_CIconTextDraw,             &o_CIconTextDraw);
 
     // Virtual HUD scope hooks
     HookAddr(Retail::ADDR_CDISPLAYMANAGER_GETRTDIMS,     &hk_GetRenderTargetDimensions, &o_GetRTDims);
@@ -795,6 +870,7 @@ static DWORD WINAPI InitThread(LPVOID lpParam) {
     HookAddr(Retail::ADDR_CPROGRESSDISPLAY_DRAWRETAIL,   &hk_DrawRetailDisplay,         &o_DrawRetailDisplay);
     HookAddr(Retail::ADDR_CRENDERMANAGER2D_ADDTEXT,      &hk_AddText,                   &o_AddText);
     HookAddr(Retail::ADDR_CRENDERMANAGER2D_ADD2DTRI,     &hk_Add2DTri,                  &o_Add2DTri);
+    HookAddr(Retail::ADDR_MOVIESUBTITLES_UPDATE,         &hk_MovieSubtitlesUpdate,      &o_MovieSubtitlesUpdate);
     HookAddr(Retail::ADDR_CENGINE_WORLDTOSCREEN,           &hk_ConvertWorldPosToScreenPos,        &o_ConvertWorldPosToScreenPos);
 
     return 0;
